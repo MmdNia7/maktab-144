@@ -2,12 +2,19 @@ from user import User
 from connect_db import ConnectDB
 from api import Getapi
 from datetime import datetime , timedelta
+import bcrypt
+from decimal import Decimal
+
+
+class InsufficientBalanceError(Exception):
+    pass
 
 
 
 class AirlineSystem(ConnectDB):
     def __init__(self):
         self.user = User()
+        self.con = self.user.con
         self.api = Getapi()
 
 
@@ -57,8 +64,10 @@ class AirlineSystem(ConnectDB):
             print("2. Wallet")
             print("3. Increase balance")
             print("4. By Ticket")
-            print("5. My Ticket")
-            print("6. Change Password")
+            print("5. Cansel Ticket")
+            print("6. My Ticket")
+            print("7. Transaction History")
+            print("8. Change Password")
             print("0. Exit")
             choice = input("Choose an option: ")
             if choice == "1":
@@ -70,8 +79,12 @@ class AirlineSystem(ConnectDB):
             elif choice == "4":
                 self.buy_ticket()
             elif choice == "5":
-                self.my_tickets()
+                self.cancel_ticket()
             elif choice == "6":
+                self.my_tickets()
+            elif choice == "7":
+                self.transaction_history()
+            elif choice == "8":
                 self.change_password()
             elif choice == "0":
                 break
@@ -85,6 +98,8 @@ class AirlineSystem(ConnectDB):
         for flight in flights:
             print(flight)
             self.api.get_weather(flight[3])
+            print("-"*30)
+
 
 
     def wallet(self):
@@ -97,24 +112,42 @@ class AirlineSystem(ConnectDB):
         if amount <= 0:
             print("Invalid amount!")
             return
+
         query = """
             UPDATE users
             SET balance = balance + %s
             WHERE id = %s
+            RETURNING balance
         """
-        with self.user.con.cursor() as cursor:
+
+        with self.con.cursor() as cursor:
             cursor.execute(query, (amount, self.current_user[0]))
+            new_balance = cursor.fetchone()[0]
 
             query = """
-                INSERT INTO transactions (user_id, amount, type)
-                VALUES (%s, %s, %s)
-                """
-            cursor.execute(query, (self.current_user[0], amount, "deposit"))
-        self.user.con.commit()
+                INSERT INTO transactions (user_id, amount, type, description)
+                VALUES (%s, %s, %s, %s)
+            """
+            cursor.execute(query, (self.current_user[0], amount, "deposit","Wallet charged"))
+
+        self.con.commit()
+
+        self.current_user = self.current_user[:6] + (new_balance,)
+
         print("Wallet charged successfully!")
 
 
     def buy_ticket(self):
+        query = """
+        select flight_number , origin_airport, destination_airport, price
+        from flights
+        """
+        with self.con.cursor() as cursor:
+            cursor.execute(query)
+            flights = cursor.fetchall()
+        for flight in flights:
+            print(f"flight_number: {flight[0]} | origin_airport: {flight[1]} | destination_airport: {flight[2]} | price: {flight[3]}")
+
         flight_number = input("Enter flight number: ")
 
         query = """
@@ -130,19 +163,18 @@ class AirlineSystem(ConnectDB):
             print("Flight not found!")
             return
 
-        if flight[8] != "active":
+        if flight[8] == "CANCELLED" or flight[8] == "COMPLETED":
             print("This flight is not available!")
             return
 
         if flight[9] >= flight[7]:
             print("No seats available!")
             return
-
-        if self.current_user[6] < flight[6]:
-            print("Insufficient wallet balance!")
-            return
-
+        
         try:
+            if self.current_user[6] < flight[6]:
+                raise InsufficientBalanceError("Insufficient balance!")
+            
             with self.user.con.cursor() as cursor:
 
                 query = """
@@ -158,7 +190,7 @@ class AirlineSystem(ConnectDB):
 
                 if not seat:
                     print("No seats available!")
-                    self.user.con.rollback()
+                    self.con.rollback()
                     return
 
                 query = """
@@ -166,12 +198,7 @@ class AirlineSystem(ConnectDB):
                     (username, flight_number, purchase_time, price, seat_id)
                     VALUES (%s, %s, CURRENT_TIMESTAMP, %s, %s)
                 """
-                cursor.execute(query, (
-                    self.current_user[3],
-                    flight[1],
-                    flight[6],
-                    seat[0]
-                ))
+                cursor.execute(query, (self.current_user[3],flight[1],flight[6],seat[0]))
 
                 query = """
                     UPDATE seats
@@ -184,8 +211,10 @@ class AirlineSystem(ConnectDB):
                     UPDATE users
                     SET balance = balance - %s
                     WHERE id = %s
+                    RETURNING balance
                 """
                 cursor.execute(query, (flight[6], self.current_user[0]))
+                new_balance = cursor.fetchone()[0]
 
                 query = """
                     UPDATE flights
@@ -195,17 +224,22 @@ class AirlineSystem(ConnectDB):
                 cursor.execute(query, (flight[0],))
 
                 query = """
-                    INSERT INTO transactions (user_id, amount, type)
-                    VALUES (%s, %s, %s)
+                    INSERT INTO transactions (user_id, amount, type,description)
+                    VALUES (%s, %s, %s, %s)
                 """
                 cursor.execute(query, (
                     self.current_user[0],
                     flight[6],
-                    "purchase"
+                    "purchase",
+                    f"Ticket purchased for flight {flight[1]}"
                 ))
 
             self.user.con.commit()
+            self.current_user = self.current_user[:6] + (new_balance,)
             print(f"Ticket purchased successfully! Seat: {seat[1]} ({seat[2]})")
+
+        except InsufficientBalanceError as e:
+            print(e)
 
         except Exception as e:
             self.user.con.rollback()
@@ -221,72 +255,86 @@ class AirlineSystem(ConnectDB):
         with self.con.cursor() as cursor:
             cursor.execute(query, (self.current_user[3],))
             tickets = cursor.fetchall()
+
             for ticket in tickets:
                 print(f"Ticket ID: {ticket[0]} | Flight: {ticket[2]} | Price: {ticket[4]} | Status: {ticket[6]}")
 
         ticket_id = int(input("Input ticket_id: "))
-        query = """
-            SELECT * FROM tickets
-            WHERE id = %s AND username = %s
-        """
+
         with self.con.cursor() as cursor:
+            query = """
+                SELECT * FROM tickets
+                WHERE id = %s AND username = %s
+            """
             cursor.execute(query, (ticket_id, self.current_user[3]))
             ticket = cursor.fetchone()
-        if not ticket:
-            print("Ticket not found!")
-            return
-        if ticket[6] != "PAID":
-            print("This ticket cannot be cancelled!")
-            return
 
-        query = """
-            SELECT departure_time FROM flights
-            WHERE flight_number = %s
-        """
-        with self.con.cursor() as cursor:
+            if not ticket:
+                print("Ticket not found!")
+                return
+
+            if ticket[6] != "PAID":
+                print("This ticket cannot be cancelled!")
+                return
+
+            query = """
+                SELECT  id,departure_time FROM flights
+                WHERE flight_number = %s
+            """
             cursor.execute(query, (ticket[2],))
             flight = cursor.fetchone()
 
-        if flight[0] <= datetime.now() + timedelta(hours=24):
-            print("Ticket cancellation time has expired!")
-            return
+            if flight[1] <= datetime.now() + timedelta(hours=24):
+                print("Ticket cancellation time has expired!")
+                return
 
-        query = """
-            UPDATE tickets
-            SET status = 'CANCELLED'
-            WHERE id = %s
-        """
-        with self.con.cursor() as cursor:
+            query = """
+                UPDATE tickets
+                SET status = 'CANCELLED'
+                WHERE id = %s
+            """
             cursor.execute(query, (ticket_id,))
 
-        refund_amount = ticket[4] * 0.8
-        query = """
-            UPDATE users
-            SET balance = balance + %s
-            WHERE id = %s
-        """
-        with self.con.cursor() as cursor:
+            query = """
+                UPDATE seats
+                SET is_booked = FALSE
+                WHERE id = %s
+            """
+            cursor.execute(query, (ticket[5],))
+
+            query = """
+                UPDATE flights
+                SET booked_seats = booked_seats - 1
+                WHERE id = %s
+            """
+            cursor.execute(query, (flight[0],))
+
+            refund_amount = ticket[4] * Decimal("0.8")
+            query = """
+                UPDATE users
+                SET balance = balance + %s
+                WHERE id = %s
+                RETURNING balance
+            """
             cursor.execute(query, (refund_amount, self.current_user[0]))
+            new_balance = cursor.fetchone()[0]
 
-        self.con.commit()
-        print("Ticket cancelled successfully!")          
+            query = """
+                INSERT INTO transactions (user_id, amount, type, description)
+                VALUES (%s, %s, %s, %s)
+            """
+            cursor.execute(query, 
+                (self.current_user[0],refund_amount,"refund",f"Refund for ticket ID {ticket_id}"))
 
-        query = """
-            INSERT INTO transactions (user_id, amount, type)
-            VALUES (%s, %s, %s)
-        """
-        with self.con.cursor() as cursor:
-            cursor.execute(query, (
-                self.current_user[0],
-                refund_amount,
-                "refund"
-            ))
-                    
+        self.user.con.commit()
+        self.current_user = self.current_user[:6] + (new_balance,)
+        print("Ticket cancelled successfully!")
 
+    
     def my_tickets(self):
         query = """
             SELECT * FROM tickets
-            WHERE username = %s
+            WHERE username = %s 
         """
 
         with self.user.con.cursor() as cursor:
@@ -296,6 +344,7 @@ class AirlineSystem(ConnectDB):
         if not tickets:
             print("You have no tickets!")
             return
+        
         print("*** My Tickets ***")
         for ticket in tickets:
             print(ticket)
@@ -303,7 +352,7 @@ class AirlineSystem(ConnectDB):
 
     def transaction_history(self):
         query = """
-            SELECT amount, type, created_at
+            SELECT amount, type, created_at, description
             FROM transactions
             WHERE user_id = %s
         """
@@ -312,11 +361,27 @@ class AirlineSystem(ConnectDB):
             transactions = cursor.fetchall()
 
             for transaction in transactions:
-                print(f"Amount: {transaction[0]} | Type: {transaction[1]} | Date: {transaction[2]}")
+                print(
+                    f"Amount: {transaction[0]} | "
+                    f"Type: {transaction[1]} | "
+                    f"Date: {transaction[2]} | "
+                    f"Description: {transaction[3]}")
 
 
     def change_password(self):
-        pass
+        new_password = input("Enter new password: ")
+        hashed_password = bcrypt.hashpw(new_password.encode(),bcrypt.gensalt()).decode()
+        
+        query = """
+        UPDATE users
+        SET password = %s
+        WHERE id = %s
+        """
+
+        with self.con.cursor() as cursor:
+            cursor.execute(query,(hashed_password,self.current_user[0]))
+        self.user.con.commit()
+        print("Password changed successfully.!")
 
 #-------------------admin------------------------------
 
@@ -339,6 +404,7 @@ class AirlineSystem(ConnectDB):
             print("1. View Users")
             print("2. Manage Airports")
             print("3. Manage Flights")
+            print("4. change_password")
             print("0. Exit")
 
             choice = input("Choose an option: ")
@@ -348,6 +414,8 @@ class AirlineSystem(ConnectDB):
                 self.ManageAirport()
             elif choice == "3":
                 self.ManageFlight()
+            elif choice == "4":
+                self.change_password()
             elif choice == "0":
                 break
 
@@ -356,7 +424,7 @@ class AirlineSystem(ConnectDB):
         while True:
             print("1. Add Airport")
             print("2. Update Airport")
-            print("3.Delete Airport")
+            print("3. Delete Airport")
             print("4. view airport")
             print("0. Exit")
 
@@ -395,13 +463,32 @@ class AirlineSystem(ConnectDB):
 
 
     def view_users(self):
-        query = "SELECT * FROM users"
+        query = """SELECT * FROM users
+        order by id
+        """
         with self.user.con.cursor() as cursor:
             cursor.execute(query)
             users = cursor.fetchall()
+       
         for user in users:
+            if user[5] == True:
+                continue
             print(user)
         
+    def change_password(self):
+            new_password = input("Enter new password: ")
+            hashed_password = bcrypt.hashpw(new_password.encode(),bcrypt.gensalt()).decode()
+            
+            query = """
+            UPDATE users
+            SET password = %s
+            WHERE id = %s
+            """
+    
+            with self.con.cursor() as cursor:
+                cursor.execute(query,(hashed_password,self.current_admin[0]))
+            self.user.con.commit()
+            print("Password changed successfully.!")
 
 
     def view_airports(self):
@@ -426,10 +513,10 @@ class AirlineSystem(ConnectDB):
             VALUES (%s, %s, %s, %s, %s, %s)
         """
 
-        with self.user.con.cursor() as cursor:
+        with self.con.cursor() as cursor:
             cursor.execute(query, (code, name, city, country, latitude, longitude))
 
-        self.user.con.commit()
+        self.con.commit()
         print("Airport added successfully!")
 
 
@@ -443,27 +530,29 @@ class AirlineSystem(ConnectDB):
 
         query = """
             UPDATE airports
-            SET name = %s, city = %s, country = %s,
-                latitude = %s, longitude = %s
+            SET code = %s, name = %s, city = %s, country = %s,latitude = %s, longitude = %s
             WHERE code = %s
         """
 
-        with self.user.con.cursor() as cursor:
-            cursor.execute(query, (name, city, country, latitude, longitude, code))
+        with self.con.cursor() as cursor:
+            cursor.execute(query, (code,name, city, country, latitude, longitude, code))
 
-        self.user.con.commit()
+        self.con.commit()
         print("Airport updated successfully!")
 
 
     def delete_airport(self):
         code = input("Enter airport code: ")
 
-        query = "DELETE FROM airports WHERE code = %s"
+        query = """
+        DELETE FROM airports
+        WHERE code = %s
+        """
 
-        with self.user.con.cursor() as cursor:
+        with self.con.cursor() as cursor:
             cursor.execute(query, (code,))
 
-        self.user.con.commit()
+        self.con.commit()
         print("Airport deleted successfully!")
         
 
@@ -476,6 +565,17 @@ class AirlineSystem(ConnectDB):
         price = float(input("Price: "))
         capacity = int(input("Capacity: "))
 
+        departure = datetime.strptime(departure, "%Y-%m-%d %H:%M")
+        arrival = datetime.strptime(arrival, "%Y-%m-%d %H:%M")
+
+        if origin == destination:
+            print("Error: Origin and destination cannot be the same.")
+            return
+
+        if departure >= arrival:
+            print("Error: Departure time must be before arrival time.")
+            return
+
         query = """
             INSERT INTO flights
             (flight_number, origin_airport, destination_airport,
@@ -483,13 +583,11 @@ class AirlineSystem(ConnectDB):
             VALUES (%s, %s, %s, %s, %s, %s, %s)
         """
 
-        with self.user.con.cursor() as cursor:
-            cursor.execute(query, (
-                flight_number, origin, destination,
-                departure, arrival, price, capacity
-            ))
+        with self.con.cursor() as cursor:
+            cursor.execute(query, 
+                (flight_number, origin, destination,departure, arrival, price, capacity))
 
-        self.user.con.commit()
+        self.con.commit()
         print("Flight added successfully!")
 
 
@@ -502,6 +600,20 @@ class AirlineSystem(ConnectDB):
         price = float(input("New price: "))
         capacity = int(input("New capacity: "))
         status = input("New status: ")
+        if status not in ("SCHEDULED", "DELAYED", "CANCELLED", "COMPLETED"):
+            print("Invalid flight status!")
+            return
+
+        departure = datetime.strptime(departure, "%Y-%m-%d %H:%M")
+        arrival = datetime.strptime(arrival, "%Y-%m-%d %H:%M")
+
+        if origin == destination:
+            print("Error: Origin and destination cannot be the same.")
+            return
+
+        if departure >= arrival:
+            print("Error: Departure time must be before arrival time.")
+            return
 
         query = """
             UPDATE flights
@@ -516,13 +628,10 @@ class AirlineSystem(ConnectDB):
         """
 
         with self.user.con.cursor() as cursor:
-            cursor.execute(query, (
-                origin, destination, departure,
-                arrival, price, capacity, status,
-                flight_number
-            ))
+            cursor.execute(query,
+                (origin, destination, departure,arrival, price, capacity, status,flight_number))
 
-        self.user.con.commit()
+        self.con.commit()
         print("Flight updated successfully!")
 
 
@@ -534,10 +643,10 @@ class AirlineSystem(ConnectDB):
             WHERE flight_number = %s
         """
 
-        with self.user.con.cursor() as cursor:
+        with self.con.cursor() as cursor:
             cursor.execute(query, (flight_number,))
 
-        self.user.con.commit()
+        self.con.commit()
         print("Flight deleted successfully!")
 
 

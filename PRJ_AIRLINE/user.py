@@ -15,7 +15,7 @@ class User(ConnectDB):
             with self.con.cursor() as cursor:
                 cursor.execute(query, (first_name, last_name, username, hashed_password))
             self.con.commit()
-        except psycopg2.errors:
+        except psycopg2.Error:
             return "Registration failed"
 
 
@@ -31,3 +31,27 @@ class User(ConnectDB):
         if user and bcrypt.checkpw(password.encode(), user[4].encode()):
             return user
         return None
+    
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    
